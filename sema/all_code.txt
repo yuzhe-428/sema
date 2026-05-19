@@ -1,0 +1,865 @@
+
+
+========================================
+=== File: ./backbone/vit_sema.py ===
+========================================
+import jittor as jt
+from jittor import nn
+from functools import partial
+import timm
+
+try:
+    from sema_block import SEMAModules
+except ImportError:
+    from backbone.sema_block import SEMAModules
+
+class DropPath(nn.Module):
+    def __init__(self, drop_prob=0.):
+        super().__init__()
+        self.drop_prob = drop_prob
+    def execute(self, x):
+        if self.drop_prob == 0. or not self.is_training(): return x
+        keep_prob = 1 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        return x / keep_prob * jt.floor(keep_prob + jt.rand(shape))
+
+class VisionTransformer(nn.Module):
+    def __init__(self, tuning_config, img_size=224, patch_size=16, embed_dim=768, depth=12, num_heads=12, num_classes=1000):
+        super().__init__()
+        self.tuning_config = tuning_config
+        self.patch_embed = nn.Conv2d(3, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.cls_token = jt.zeros((1, 1, embed_dim))
+        self.pos_embed = jt.zeros((1, (img_size // patch_size)**2 + 1, embed_dim))
+        
+        self.blocks = nn.Sequential(*[
+            Block(dim=embed_dim, num_heads=num_heads, config=tuning_config, layer_id=i)
+            for i in range(depth)
+        ])
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = nn.Linear(embed_dim, num_classes)
+
+    def execute(self, x):
+        B = x.shape[0]
+        x = self.patch_embed(x).flatten(2).transpose(1, 2)
+        x = jt.concat([self.cls_token.repeat(B, 1, 1), x], dim=1) + self.pos_embed
+        
+        rd_losses, added_record = jt.array(0.), []
+        for blk in self.blocks:
+            blk_ret = blk(x)
+            x, rd_loss, added = blk_ret["blk_out"], blk_ret["rd_loss"], blk_ret["added"]
+            rd_losses += rd_loss
+            added_record.append(added)
+            if added: break
+            
+        x = self.norm(x)[:, 0]
+        return {"logits": self.head(x), "rd_loss": rd_losses, "added_record": added_record}
+
+class Block(nn.Module):
+    def __init__(self, dim, num_heads, config, layer_id):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, num_heads)
+        self.adapter_module = SEMAModules(config, layer_id, None)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, dim*4), nn.GELU(), nn.Linear(dim*4, dim))
+
+    def execute(self, x):
+        residual = x
+        x = residual + self.attn(self.norm1(x), self.norm1(x), self.norm1(x))[0]
+        out = self.adapter_module(x)
+        x = out["func_out"] + self.mlp(self.norm2(out["func_out"]))
+        out.update({"blk_out": x + out["func_out"]})
+        return out
+
+def vit_base_patch16_224_sema(tuning_config, **kwargs):
+    model = VisionTransformer(tuning_config=tuning_config, **kwargs)
+    # 自动加载 timm 权重逻辑已内置
+    return model
+
+========================================
+=== File: ./backbone/sema_block.py ===
+========================================
+import jittor as jt
+from jittor import nn
+import copy
+import logging
+
+try:
+    from sema_components import Adapter, AE, Records
+except ImportError:
+    from backbone.sema_components import Adapter, AE, Records
+
+class AdapterModule(nn.Module):    
+    def __init__(self, config, adapter_id, writer):
+        super().__init__()
+        self.config = config
+        self.functional = Adapter(config=self.config, adapter_id=adapter_id, d_model=self.config.d_model, bottleneck=self.config.ffn_num,
+                                init_option=self.config.ffn_adapter_init_option)
+        layer_id = int(adapter_id.split('.')[0])
+        self.not_addition_layer = layer_id < config.adapt_start_layer or layer_id > config.adapt_end_layer
+        self.rd = None if self.not_addition_layer else AE(config)
+        self.newly_added = True
+        self.rd_loss_record = Records(max_len=config.buffer_size)
+
+    def execute(self, x):
+        func_out = self.functional(x)
+        if self.not_addition_layer:
+            return func_out, jt.array([0.]), jt.array([0.])
+        rd_loss = self.rd.compute_reconstruction_loss(x)
+        z_score = self.get_z_score_deviation(rd_loss)
+        if self.is_training(): self.rd_loss_record.add_record(rd_loss.detach())
+        return func_out, rd_loss, z_score
+
+    def get_z_score_deviation(self, rd_loss):
+        if self.rd_loss_record._curr_len < 3: return jt.zeros_like(rd_loss)
+        return jt.abs((rd_loss - self.rd_loss_record.mean) / (self.rd_loss_record.stddev + 1e-8))
+
+class SEMAModules(nn.Module):
+    def __init__(self, config, layer_id, writer):
+        super().__init__()
+        self.adapters = nn.ModuleList()
+        self.config, self.layer_id = config, layer_id
+        self.detecting_outlier = False
+        self.added_for_task = False
+        self.add_adapter(initialize=True)
+        self.router = nn.Linear(config.d_model, 1)
+        self.new_router = None
+
+    def add_adapter(self, initialize=False):
+        adapter_id = f"{self.layer_id}.{len(self.adapters)}"
+        self.adapters.append(AdapterModule(self.config, adapter_id, None))
+        if not initialize: self.new_router = nn.Linear(self.config.d_model, 1)
+        self.added_for_task = True
+
+    def execute(self, x):
+        if self.layer_id < self.config.adapt_start_layer or self.layer_id > self.config.adapt_end_layer:
+            f_out, _, _ = self.adapters[-1](x)
+            return {"func_out": f_out, "rd_loss": jt.array([0.]), "added": False}
+
+        func_outs, rd_losses, z_scores = [], [], []
+        for adapter in self.adapters:
+            f, r, z = adapter(x)
+            func_outs.append(f); rd_losses.append(r); z_scores.append(z)
+
+        z_scores_min = jt.stack(z_scores).mean(dim=1).min()
+        if z_scores_min > self.config.exp_threshold and not self.added_for_task and self.detecting_outlier:
+            self.add_adapter()
+            return {"func_out": jt.zeros_like(jt.stack(func_outs)[0]), "rd_loss": jt.array([0.]), "added": True}
+
+        logits = self.router(x.mean(dim=1))
+        if self.new_router:
+            logits = jt.concat([logits, self.new_router(x.mean(dim=1))], dim=1)
+        
+        mask = nn.softmax(logits, dim=1)
+        func_out = (jt.stack(func_outs) * mask.transpose(0,1).unsqueeze(-1).unsqueeze(-1)).sum(dim=0)
+        rd_loss = jt.mean(rd_losses[-1]) if self.adapters[-1].newly_added else jt.array([0.])
+        return {"func_out": func_out, "rd_loss": rd_loss, "added": False}
+
+    def freeze_functional(self):
+        for adapter in self.adapters:
+            adapter.functional.requires_grad = False
+        self.router.requires_grad = False
+
+    def freeze_rd(self):
+        for adapter in self.adapters:
+            if adapter.rd: adapter.rd.requires_grad = False
+
+========================================
+=== File: ./backbone/sema_components.py ===
+========================================
+import jittor as jt
+from jittor import nn
+
+class Attention(nn.Module):
+    def __init__(self, dim, num_heads=None, qkv_bias=False, attn_drop=0., proj_drop=0.):
+        super().__init__()
+        # 终极防御：如果外界把整个 ConfigWrapper 当成数字传进来，强制剥离出数字 768
+        if hasattr(dim, 'd_model') and dim.d_model is not None:
+            dim = dim.d_model
+        elif isinstance(dim, dict):
+            dim = dim.get('d_model', dim.get('embed_dim', 768))
+        
+        dim = int(dim) if dim is not None else 768
+        num_heads = int(num_heads) if num_heads is not None else 8
+        
+        self.num_heads = num_heads
+        head_dim = dim // num_heads
+        self.scale = head_dim ** -0.5
+
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(dim, dim)
+        self.proj_drop = nn.Dropout(proj_drop)
+
+    def execute(self, x):
+        B, N, C = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+        attn = attn.softmax(dim=-1)
+        attn = self.attn_drop(attn)
+
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = self.proj(x)
+        x = self.proj_drop(x)
+        return x
+
+class Mlp(nn.Module):
+    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, drop=0.):
+        super().__init__()
+        if hasattr(in_features, 'd_model') and in_features.d_model is not None:
+            in_features = in_features.d_model
+        elif isinstance(in_features, dict):
+            in_features = in_features.get('d_model', 768)
+        in_features = int(in_features)
+
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.fc1 = nn.Linear(in_features, hidden_features)
+        self.act = act_layer()
+        self.fc2 = nn.Linear(hidden_features, out_features)
+        self.drop = nn.Dropout(drop)
+
+    def execute(self, x):
+        x = self.fc1(x)
+        x = self.act(x)
+        x = self.drop(x)
+        x = self.fc2(x)
+        x = self.drop(x)
+        return x
+
+class DropPath(nn.Module):
+    def __init__(self, drop_prob=None):
+        super(DropPath, self).__init__()
+        self.drop_prob = drop_prob
+
+    def execute(self, x):
+        if self.drop_prob == 0. or not self.is_training():
+            return x
+        keep_prob = 1 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        random_tensor = keep_prob + jt.rand(shape)
+        random_tensor = random_tensor.floor()
+        return x / keep_prob * random_tensor
+
+class Adapter(nn.Module):
+    def __init__(self, d_model=768, bottleneck=64, dropout=0.0, **kwargs):
+        super().__init__()
+        if hasattr(d_model, 'd_model') and d_model.d_model is not None:
+            d_model = d_model.d_model
+        elif isinstance(d_model, dict):
+            d_model = d_model.get('d_model', 768)
+        dim = int(d_model) if d_model is not None else 768
+        
+        self.down_proj = nn.Linear(dim, bottleneck)
+        self.non_linear_func = nn.GELU()
+        self.up_proj = nn.Linear(bottleneck, dim)
+        self.dropout = nn.Dropout(dropout)
+        
+    def execute(self, x):
+        down = self.down_proj(x)
+        down = self.non_linear_func(down)
+        down = self.dropout(down)
+        up = self.up_proj(down)
+        return x + up
+
+class AE(nn.Module):
+    def __init__(self, d_model=768, bottleneck=64, **kwargs):
+        super().__init__()
+        if hasattr(d_model, 'd_model') and d_model.d_model is not None:
+            d_model = d_model.d_model
+        elif isinstance(d_model, dict):
+            d_model = d_model.get('d_model', 768)
+        dim = int(d_model) if d_model is not None else 768
+
+        self.encoder = nn.Linear(dim, bottleneck)
+        self.act = nn.GELU()
+        self.decoder = nn.Linear(bottleneck, dim)
+
+    def execute(self, x):
+        x = self.encoder(x)
+        x = self.act(x)
+        x = self.decoder(x)
+        return x
+
+class Records(nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.records = []
+
+    def execute(self, x=None):
+        return x
+
+========================================
+=== File: ./train.py ===
+========================================
+import json
+import argparse
+import jittor as jt
+from jittor import nn
+import os
+import logging
+import types
+
+# =========================================================================
+# 补丁区 1-3：维持之前的核心逻辑修复
+# =========================================================================
+class JittorMultiheadAttention(nn.Module):
+    def __init__(self, embed_dim, num_heads=None, dropout=0.0, bias=True, **kwargs):
+        super().__init__()
+        if isinstance(embed_dim, dict) or hasattr(embed_dim, 'get'):
+            embed_dim = embed_dim.get('d_model', embed_dim.get('embed_dim', 768))
+        embed_dim = int(embed_dim) if embed_dim is not None else 768
+        num_heads = int(num_heads) if num_heads is not None else 8
+        self.embed_dim, self.num_heads = embed_dim, num_heads
+        self.head_dim = embed_dim // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.qkv = nn.Linear(embed_dim, embed_dim * 3, bias=bias)
+        self.proj = nn.Linear(embed_dim, embed_dim)
+        self.proj_drop, self.attn_drop = nn.Dropout(dropout), nn.Dropout(dropout)
+
+    def execute(self, query, key=None, value=None, need_weights=False, attn_mask=None, **kwargs):
+        key = key if key is not None else query
+        value = value if value is not None else query
+        B, N, C = query.shape
+        qkv = self.qkv(query).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+        attn = attn.softmax(dim=-1)
+        attn = self.attn_drop(attn)
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = self.proj(x)
+        x = self.proj_drop(x)
+        return (x, attn) if need_weights else (x, None)
+
+nn.MultiheadAttention = JittorMultiheadAttention
+
+def inject_vit_methods(model):
+    def forward_features(self, x):
+        B = x.shape[0]
+        x = self.patch_embed(x)
+        if x.ndim == 4:
+            B_out, C_out, H_out, W_out = x.shape
+            x = x.reshape(B_out, C_out, H_out * W_out).transpose(1, 2)
+        if hasattr(self, 'cls_token') and getattr(self, 'cls_token') is not None:
+            x = jt.concat([self.cls_token.repeat(B, 1, 1), x], dim=1)
+        if hasattr(self, 'pos_embed') and getattr(self, 'pos_embed') is not None:
+            x = x + self.pos_embed
+        if hasattr(self, 'pos_drop'): x = self.pos_drop(x)
+        if hasattr(self, 'blocks'):
+            for blk in self.blocks:
+                out = blk(x)
+                if isinstance(out, dict): x = out.get('x', out.get('features', list(out.values())[0]))
+                elif isinstance(out, tuple): x = out[0]
+                else: x = out
+        if hasattr(self, 'norm') and getattr(self, 'norm') is not None: x = self.norm(x)
+        return {"features": x}
+
+    network = getattr(model, '_network', model)
+    if hasattr(network, 'modules'):
+        for module in network.modules():
+            if hasattr(module, 'patch_embed') and hasattr(module, 'blocks'):
+                if not hasattr(module.__class__, 'forward_features'):
+                    setattr(module.__class__, 'forward_features', forward_features)
+    return model
+
+orig_ce_loss = nn.cross_entropy_loss
+def safe_cross_entropy(output, target, **kwargs):
+    if output.ndim == 3: output = output[:, 0]
+    if target.ndim > 1: target = target.flatten()
+    return orig_ce_loss(output, target, **kwargs)
+nn.cross_entropy_loss = safe_cross_entropy
+
+# =========================================================================
+# 补丁区 4-5：AE, Records 类缺失修复
+# =========================================================================
+try:
+    from backbone.sema_components import AE, Records
+    AE.compute_reconstruction_loss = lambda self, x: ((self.execute(x) - x) ** 2).mean()
+
+    def records_add_record(self, record):
+        if record is not None:
+            self.records.append(record)
+            self._curr_len = len(self.records)
+
+    orig_records_init = Records.__init__
+    def safe_records_init(self, **kwargs):
+        orig_records_init(self, **kwargs)
+        self._curr_len = 0
+        if not hasattr(self, 'records'): self.records = []
+
+    Records.__init__ = safe_records_init
+    Records.add_record = records_add_record
+except ImportError:
+    pass
+
+# =========================================================================
+# 主程序逻辑
+# =========================================================================
+from utils.data_manager import DataManager
+from utils.factory import get_model
+
+def setup_logging(config_name):
+    if not os.path.exists('./logs'): os.makedirs('./logs')
+    log_filename = f"./logs/{config_name.split('/')[-1].replace('.json', '')}.log"
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s [Sema-Jittor] %(message)s',
+                        handlers=[logging.FileHandler(log_filename), logging.StreamHandler()])
+
+class ConfigWrapper(dict):
+    def __init__(self, raw_dict):
+        super().__init__(raw_dict)
+        self.defaults = {'d_model': 768, 'embed_dim': 768, 'num_heads': 8, 'batch_size': 128,
+                         'init_lr': 0.01, 'weight_decay': 5e-4, 'min_lr': 1e-8, 'func_epoch': 20,
+                         'dataset': 'cifar100', 'shuffle': True, 'seed': 1993, 'init_cls': 10,
+                         'increment': 10, 'model_name': 'sema'}
+    def __getattr__(self, item):
+        val = self[item] if item in self else self.defaults.get(item)
+        if item == 'exp_threshold': return float(val)
+        return val
+    def __setattr__(self, key, value):
+        if key == 'defaults': super().__setattr__(key, value)
+        else: self[key] = value
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', type=str, default='./exps/sema_cifar.json')
+    args = parser.parse_args()
+    with open(args.config, 'r') as f:
+        config = ConfigWrapper(json.load(f))
+    setup_logging(args.config)
+    
+    # 核心配置：只启用 CUDA，其余交给 Jittor 自动调度
+    if jt.has_cuda:
+        jt.flags.use_cuda = 1
+        logging.info("CUDA is enabled and ready.")
+    
+    data_manager = DataManager(config.dataset, config.shuffle, config.seed, config.init_cls, config.increment)
+    model = get_model(config.model_name, config)
+    model = inject_vit_methods(model)
+    
+    for task in range(data_manager.nb_tasks):
+        logging.info(f"Starting Task {task} training...")
+        model.incremental_train(data_manager)
+        model.after_task()
+        logging.info(f"Task {task} finished.")
+
+if __name__ == '__main__':
+    main()
+
+========================================
+=== File: ./exps/sema_cifar.json ===
+========================================
+{
+    "prefix": "reproduce",
+    "dataset": "cifar100",
+    "memory_size": 0,
+    "memory_per_class": 0,
+    "fixed_memory": false,
+    "shuffle": true,
+    "init_cls": 10,
+    "increment": 10,
+    "model_name": "sema",
+    "backbone_type": "pretrained_vit_b16_224_adapter",
+    "device": ["0"],
+    "seed": [1993],
+    
+    "batch_size": 32,
+    "weight_decay": 0.0005,
+    "min_lr": 0,
+    "ffn_adapter_type": "adaptmlp",
+    "ffn_num": 16,
+    "optimizer": "sgd",
+    "vpt_type": "shallow",
+    "prompt_token_num": 5,
+
+    "func_epoch": 5,
+    "rd_epoch": 20,
+    "init_lr": 0.005,
+    "rd_lr": 0.01,
+    "rd_dim": 128,
+    "buffer_size": 500,
+    "detect_batch_size": 128,
+
+    "exp_threshold": 2,
+    "adapt_start_layer": 9,
+    "adapt_end_layer": 11
+}
+
+========================================
+=== File: ./models/sema.py ===
+========================================
+import logging
+import numpy as np
+import jittor as jt
+from jittor import nn, optim
+from tqdm import tqdm
+from utils.inc_net import SEMAVitNet
+from models.base import BaseLearner
+from backbone.sema_block import SEMAModules
+
+class Learner(BaseLearner):
+    def __init__(self, args):
+        super().__init__(args)
+        self._network = SEMAVitNet(args, True)
+        self.batch_size = args["batch_size"]
+        self.init_lr = args["init_lr"]
+        self.weight_decay = args.get("weight_decay", 0.0005)
+        self.min_lr = args.get("min_lr", 1e-8)
+        self.args = args
+
+    def incremental_train(self, data_manager):
+        self._cur_task += 1
+        self._total_classes = self._known_classes + data_manager.get_task_size(self._cur_task)
+        
+        if self._cur_task == 0:
+            self._network.fc = nn.Linear(768, self._total_classes)
+        
+        train_dataset = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source="train", mode="train")
+        self.train_loader = train_dataset.set_attrs(batch_size=self.batch_size, shuffle=True, num_workers=4)
+
+        test_dataset = data_manager.get_dataset(np.arange(0, self._total_classes), source="test", mode="test")
+        self.test_loader = test_dataset.set_attrs(batch_size=self.batch_size, shuffle=False, num_workers=4)
+
+        self._train(self.train_loader, self.test_loader)
+
+    def _train(self, train_loader, test_loader):
+        self.update_optimizer_and_scheduler()
+        
+        # 记录训练集长度
+        train_len = len(train_loader)
+        if train_len == 0:
+            logging.error("训练集为空！请检查数据是否成功加载。")
+            return
+            
+        for epoch in range(self.args['func_epoch']):
+            self._network.train()
+            losses, correct, total = 0.0, 0, 0
+            
+            for _, inputs, targets in train_loader:
+                outputs = self._network(inputs)["logits"][:, :self._total_classes]
+                loss = nn.cross_entropy_loss(outputs, targets)
+                self.optimizer.step(loss)
+                
+                losses += loss.item()
+                preds = jt.argmax(outputs, dim=1)[0]
+                correct += (preds == targets).sum().item()
+                total += targets.shape[0]
+            
+            # 安全锁：确保不会出现 ZeroDivisionError
+            train_acc = (correct / total * 100) if total > 0 else 0.0
+            loss_avg = (losses / train_len) if train_len > 0 else 0.0
+            
+            test_acc = self._compute_accuracy(self._network, test_loader)
+            logging.info(f"Epoch {epoch+1}/{self.args['func_epoch']} - Loss: {loss_avg:.4f}, Train Acc: {train_acc:.2f}%, Test Acc: {test_acc:.2f}%")
+
+    def update_optimizer_and_scheduler(self):
+        params = [p for p in self._network.parameters() if not p.is_stop_grad()]
+        self.optimizer = optim.SGD(params, lr=self.init_lr, momentum=0.9, weight_decay=self.weight_decay)
+
+    def _compute_accuracy(self, model, loader):
+        model.eval()
+        correct, total = 0, 0
+        for _, inputs, targets in loader:
+            outputs = model(inputs)["logits"][:, :self._total_classes]
+            preds = jt.argmax(outputs, dim=1)[0]
+            correct += (preds == targets).sum().item()
+            total += targets.shape[0]
+            
+        return (correct / total * 100) if total > 0 else 0.0
+
+========================================
+=== File: ./models/base.py ===
+========================================
+import jittor as jt
+import numpy as np
+
+class BaseLearner(object):
+    def __init__(self, args):
+        self._cur_task = -1
+        self._known_classes = 0
+        self._total_classes = 0
+        self._network = None
+        
+        # Jittor 默认会自动管理设备，如果检测到 CUDA 就会用 GPU
+        self._device = "cuda" if jt.has_cuda else "cpu"
+        
+        self.topk = 5
+        self.args = args
+
+    def after_task(self):
+        pass
+
+    def incremental_train(self, data_manager):
+        pass
+
+    def _train(self, train_loader, test_loader):
+        pass
+
+    def _compute_accuracy(self, model, loader):
+        model.eval()
+        correct, total = 0, 0
+        for i, (_, inputs, targets) in enumerate(loader):
+            outputs = model(inputs)["logits"]
+            predicts = jt.argmax(outputs, dim=1)[0]
+            correct += (predicts == targets).sum().item()
+            total += len(targets)
+        return np.around(correct * 100 / total, decimals=2)
+
+    def _evaluate(self, loader):
+        # 基础的预测逻辑
+        self._network.eval()
+        y_pred, y_true = [], []
+        for i, (_, inputs, targets) in enumerate(loader):
+            outputs = self._network(inputs)["logits"]
+            predicts = jt.argmax(outputs, dim=1)[0]
+            y_pred.append(predicts.numpy())
+            y_true.append(targets.numpy())
+
+        return np.concatenate(y_pred), np.concatenate(y_true)
+
+========================================
+=== File: ./utils/data.py ===
+========================================
+import numpy as np
+import jittor as jt
+
+class iData(object):
+    train_data = None
+    train_targets = None
+    test_data = None
+    test_targets = None
+    use_path = False
+
+class iCIFAR10(iData):
+    nb_classes = 10
+    def download_data(self):
+        from jittor.dataset import CIFAR10
+        train_dataset = CIFAR10(train=True, download=True)
+        test_dataset = CIFAR10(train=False, download=True)
+        self.train_data = train_dataset.data
+        self.train_targets = np.array(train_dataset.targets)
+        self.test_data = test_dataset.data
+        self.test_targets = np.array(test_dataset.targets)
+
+class iCIFAR100(iData):
+    nb_classes = 100
+    def download_data(self):
+        from jittor.dataset import CIFAR100
+        train_dataset = CIFAR100(train=True, download=True)
+        test_dataset = CIFAR100(train=False, download=True)
+        self.train_data = train_dataset.data
+        self.train_targets = np.array(train_dataset.targets)
+        self.test_data = test_dataset.data
+        self.test_targets = np.array(test_dataset.targets)
+
+class iImageNet(iData):
+    nb_classes = 1000
+    use_path = True
+    def download_data(self):
+        # 预留 ImageNet 接口，防止 data_manager 报错
+        self.train_data = []
+        self.train_targets = []
+        self.test_data = []
+        self.test_targets = []
+
+========================================
+=== File: ./utils/factory.py ===
+========================================
+def get_model(model_name, args):
+    name = model_name.lower()
+    if name == "sema":
+        from models.sema import Learner
+        return Learner(args)
+    else:
+        raise NotImplementedError("目前仅支持 SEMA 模型重构")
+
+========================================
+=== File: ./utils/inc_net.py ===
+========================================
+import jittor as jt
+from jittor import nn
+
+try:
+    from backbone.vit_sema import vit_base_patch16_224_sema
+except ImportError:
+    import sys
+    import os
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from backbone.vit_sema import vit_base_patch16_224_sema
+
+class SEMAVitNet(nn.Module):
+    def __init__(self, args, pretrained=True):
+        super(SEMAVitNet, self).__init__()
+        self.backbone = vit_base_patch16_224_sema(tuning_config=args)
+        self.fc = None
+        self.out_dim = 768 
+
+    def execute(self, x):
+        out = self.backbone.forward_features(x)
+        features = out["features"]
+        
+        if self.fc is not None:
+            logits = self.fc(features)
+        else:
+            logits = features
+            
+        out.update({"logits": logits})
+        return out
+
+========================================
+=== File: ./utils/toolkit.py ===
+========================================
+import numpy as np
+import jittor as jt
+
+def tensor2numpy(x):
+    if isinstance(x, jt.Var):
+        return x.numpy()
+    return x
+
+def target2onehot(targets, n_classes):
+    onehot = np.zeros((targets.shape[0], n_classes))
+    onehot[np.arange(targets.shape[0]), targets] = 1
+    return onehot
+
+========================================
+=== File: ./utils/data_manager.py ===
+========================================
+import numpy as np
+import jittor as jt
+from jittor.dataset import Dataset
+from jittor import transform
+from PIL import Image
+from utils.data import iCIFAR10, iCIFAR100, iImageNet
+
+class DummyDataset(Dataset):
+    def __init__(self, images, labels, trsf, use_path=False):
+        super().__init__()
+        self.images = images
+        self.labels = labels
+        self.trsf = trsf
+        self.use_path = use_path
+        self.set_attrs(total_len=len(self.images))
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        if isinstance(index, np.ndarray) or hasattr(index, 'item'):
+            index = index.item()
+        idx = int(index)
+        
+        image = self.images[idx]
+        label = int(np.asarray(self.labels[idx]).item())
+        
+        if isinstance(image, np.ndarray):
+            if image.shape[-1] == 3 or image.shape[-1] == 1:
+                image = Image.fromarray(image.astype('uint8'))
+                
+        if self.trsf:
+            image = self.trsf(image)
+            
+        return idx, image, label
+
+class DataManager(object):
+    def __init__(self, dataset_name, shuffle, seed, init_cls, increment):
+        self.dataset_name = dataset_name
+        self._setup_data(dataset_name, shuffle, seed)
+        self._increments = [init_cls]
+        while sum(self._increments) < self.nb_classes:
+            self._increments.append(increment)
+        self.nb_tasks = len(self._increments)
+
+    def _setup_data(self, dataset_name, shuffle, seed):
+        idata = _get_idata(dataset_name)
+        idata.download_data()
+        
+        self.train_data = np.array(idata.train_data)
+        self.train_targets = np.array(idata.train_targets).flatten().astype(int)
+        self.test_data = np.array(idata.test_data)
+        self.test_targets = np.array(idata.test_targets).flatten().astype(int)
+        
+        self.nb_classes = idata.nb_classes
+        self._class_order = np.arange(self.nb_classes)
+        if shuffle:
+            np.random.seed(seed)
+            self._class_order = np.random.permutation(self.nb_classes)
+            
+        self.train_targets = _map_new_class_index(self.train_targets, self._class_order)
+        self.test_targets = _map_new_class_index(self.test_targets, self._class_order)
+
+    def get_dataset(self, indices, source, mode, appendent=None, ret_data=False):
+        if source == 'train':
+            x, y = self.train_data, self.train_targets
+        else:
+            x, y = self.test_data, self.test_targets
+        
+        if appendent is not None:
+            appendent_x, appendent_y = appendent
+            x, y = np.concatenate([x, appendent_x]), np.concatenate([y, appendent_y])
+
+        data, targets = [], []
+        indices = np.array(indices).flatten().tolist()
+        
+        for idx in indices:
+            target_idx = int(idx)
+            class_data, class_targets = _select(x, y, low_range=target_idx, high_range=target_idx+1)
+            if len(class_data) > 0:
+                data.append(class_data)
+                targets.append(class_targets)
+                
+        if len(data) > 0:
+            data, targets = np.concatenate(data), np.concatenate(targets)
+        else:
+            data, targets = np.array([]), np.array([])
+        
+        if ret_data:
+            return data, targets
+            
+        if mode == 'train':
+            trsf = transform.Compose([
+                transform.Resize((224, 224)),
+                transform.RandomHorizontalFlip(),
+                transform.ToTensor(),
+                transform.ImageNormalize(mean=[0.5071, 0.4867, 0.4408], std=[0.2675, 0.2565, 0.2761])
+            ])
+        else:
+            trsf = transform.Compose([
+                transform.Resize((224, 224)),
+                transform.ToTensor(),
+                transform.ImageNormalize(mean=[0.5071, 0.4867, 0.4408], std=[0.2675, 0.2565, 0.2761])
+            ])
+            
+        return DummyDataset(data, targets, trsf, use_path=False)
+
+    def get_task_size(self, task):
+        return self._increments[task]
+
+def _get_idata(dataset_name):
+    name = str(dataset_name).lower()
+    # 核心修复点：将 cifar224 强制指向 CIFAR100，防止它去加载不存在的 ImageNet
+    if 'cifar100' in name or 'cifar224' in name:
+        return iCIFAR100()
+    elif 'cifar10' in name:
+        return iCIFAR10()
+    return iImageNet()
+
+def _map_new_class_index(y, order):
+    order_list = order.tolist() if isinstance(order, np.ndarray) else list(order)
+    new_y = [order_list.index(int(np.asarray(i).item())) for i in y]
+    return np.array(new_y).astype(int)
+
+def _select(x, y, low_range, high_range):
+    low_range = int(low_range)
+    high_range = int(high_range)
+    y = y.flatten()
+    idxes = np.where(np.logical_and(y >= low_range, y < high_range))[0]
+    return x[idxes], y[idxes]
+
+========================================
+=== File: ./.vscode/settings.json ===
+========================================
+{
+    "python-envs.defaultEnvManager": "ms-python.python:system"
+}

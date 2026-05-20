@@ -1,0 +1,6 @@
+# Requirements for SEMA-Jittor
+jittor==1.3.10
+timm==0.9.8
+numpy==1.24.3
+Pillow>=9.0.0
+tqdm
